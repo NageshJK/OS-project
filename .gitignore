@@ -1,0 +1,39 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Runtime database, logs, state lock, and machine-specific config
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
+monitor_state.json
+monitor_state.json.stop
+monitor_state.tmp
+config.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

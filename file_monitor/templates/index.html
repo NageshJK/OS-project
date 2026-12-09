@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FileGuard OS — File Access Monitoring System</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
+  <script defer src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
+  <script defer src="{{ url_for('static', filename='js/app.js') }}"></script>
+</head>
+<body>
+  <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+  <div class="app-shell">
+    {% include "partials/sidebar.html" %}
+
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="mobile-menu-btn" class="icon-btn mobile-only" type="button" aria-label="Open navigation menu" aria-expanded="false">
+            &#9776;
+          </button>
+          <div>
+            <h1 id="page-title" class="page-title">Security Overview</h1>
+            <div class="watch-meta">
+              <span class="muted">Folder:</span>
+              <code id="topbar-watch-path" class="mono-pill">Loading...</code>
+            </div>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div id="monitor-status-pill" class="status-pill status-stopped" aria-live="polite">
+            <span class="status-dot"></span>
+            <span id="monitor-status-text">Stopped</span>
+          </div>
+          <button id="toggle-monitor-btn" class="btn btn-primary" type="button">Start Monitor</button>
+          <button id="refresh-btn" class="btn btn-secondary" type="button" title="Refresh data">Refresh</button>
+        </div>
+      </header>
+
+      <div id="os-audit-banner" class="audit-banner audit-unavailable" role="status" aria-live="polite">
+        <span id="os-audit-text">OS-level read auditing: checking availability...</span>
+        <span class="audit-hint">Watchdog tracks filesystem changes only (create, modify, rename, delete).</span>
+      </div>
+
+      <div id="global-error-banner" class="error-banner hidden" role="alert"></div>
+
+      <main class="content-area">
+        <!-- DASHBOARD VIEW -->
+        <section id="view-dashboard" class="view-section active" aria-labelledby="page-title">
+          <div class="kpi-grid">
+            <article class="card kpi-card">
+              <div class="kpi-label">Total Recorded Events</div>
+              <div id="kpi-total-events" class="kpi-value">0</div>
+              <div id="kpi-breakdown" class="kpi-sub">Created: 0 | Modified: 0 | Deleted: 0 | Moved: 0</div>
+            </article>
+            <article class="card kpi-card">
+              <div class="kpi-label">FS Change Events</div>
+              <div id="kpi-fs-events" class="kpi-value">0</div>
+              <div class="kpi-sub">Kernel change API (Watchdog)</div>
+            </article>
+            <article class="card kpi-card">
+              <div class="kpi-label">Open Security Alerts</div>
+              <div id="kpi-open-alerts" class="kpi-value text-warning">0</div>
+              <div id="kpi-total-alerts" class="kpi-sub">0 total alerts triggered</div>
+            </article>
+            <article class="card kpi-card">
+              <div class="kpi-label">OS-Level Audit Reads</div>
+              <div id="kpi-audit-events" class="kpi-value">0</div>
+              <div id="kpi-audit-state" class="kpi-sub">Requires privileged OS backend</div>
+            </article>
+          </div>
+
+          <div class="charts-grid">
+            <article class="card chart-card">
+              <div class="card-header">
+                <h2>Activity Timeline</h2>
+                <div class="segmented" role="group" aria-label="Timeline granularity">
+                  <button id="bucket-hour-btn" class="seg-btn active" type="button" data-bucket="hour">Hourly</button>
+                  <button id="bucket-day-btn" class="seg-btn" type="button" data-bucket="day">Daily</button>
+                </div>
+              </div>
+              <div class="chart-wrap">
+                <canvas id="timeline-chart"></canvas>
+              </div>
+            </article>
+
+            <article class="card chart-card">
+              <div class="card-header">
+                <h2>Events by Type</h2>
+              </div>
+              <div class="chart-wrap">
+                <canvas id="type-chart"></canvas>
+              </div>
+            </article>
+          </div>
+
+          <div class="lower-grid">
+            <article class="card">
+              <div class="card-header">
+                <h2>Top Active Paths</h2>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Path</th>
+                      <th>Hits</th>
+                      <th>Last Seen (UTC)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="top-paths-tbody">
+                    <tr><td colspan="3" class="empty-cell">No activity recorded yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2>Recent Activity</h2>
+                <span id="stream-indicator" class="badge badge-info">Live Sync</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Time (UTC)</th>
+                      <th>Source</th>
+                      <th>Type</th>
+                      <th>Path</th>
+                      <th>Severity</th>
+                    </tr>
+                  </thead>
+                  <tbody id="recent-events-tbody">
+                    <tr><td colspan="5" class="empty-cell">Waiting for filesystem events...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- LIVE EVENTS VIEW -->
+        <section id="view-live" class="view-section hidden">
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>Real-Time Event Stream</h2>
+                <p class="muted small">Distinguishes Watchdog changes (FS CHANGE) from privileged OS read logs (OS AUDIT).</p>
+              </div>
+              <div class="inline-actions">
+                <button id="live-pause-btn" class="btn btn-secondary" type="button">Pause Feed</button>
+                <button id="live-clear-btn" class="btn btn-secondary" type="button">Clear View</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Timestamp (UTC)</th>
+                    <th>Source</th>
+                    <th>Type</th>
+                    <th>Severity</th>
+                    <th>Target Path</th>
+                    <th>Destination / Actor</th>
+                  </tr>
+                </thead>
+                <tbody id="live-events-tbody">
+                  <tr><td colspan="7" class="empty-cell">No live events yet. Create, edit, rename, or delete files in the watched folder.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+
+        <!-- HISTORY VIEW -->
+        <section id="view-history" class="view-section hidden">
+          <article class="card">
+            <div class="card-header">
+              <h2>Event History &amp; Audit Search</h2>
+              <button id="export-csv-btn" class="btn btn-primary" type="button">Export CSV</button>
+            </div>
+
+            <form id="history-filter-form" class="filter-bar">
+              <div class="field">
+                <label for="filter-search">Path Search</label>
+                <input id="filter-search" type="text" placeholder="e.g. secret.txt or .locked" />
+              </div>
+              <div class="field">
+                <label for="filter-type">Event Type</label>
+                <select id="filter-type">
+                  <option value="">All Types</option>
+                  <option value="created">created</option>
+                  <option value="modified">modified</option>
+                  <option value="deleted">deleted</option>
+                  <option value="moved">moved</option>
+                  <option value="accessed">accessed</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="filter-severity">Severity</label>
+                <select id="filter-severity">
+                  <option value="">All Severities</option>
+                  <option value="info">info</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="critical">critical</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="filter-source">Source</label>
+                <select id="filter-source">
+                  <option value="">All Sources</option>
+                  <option value="fs_change">fs_change</option>
+                  <option value="os_audit">os_audit</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="filter-since">From (UTC Date)</label>
+                <input id="filter-since" type="date" />
+              </div>
+              <div class="field">
+                <label for="filter-until">To (UTC Date)</label>
+                <input id="filter-until" type="date" />
+              </div>
+              <div class="filter-actions">
+                <button class="btn btn-primary" type="submit">Apply</button>
+                <button id="filter-reset-btn" class="btn btn-secondary" type="button">Reset</button>
+              </div>
+            </form>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Timestamp (UTC)</th>
+                    <th>Source</th>
+                    <th>Type</th>
+                    <th>Severity</th>
+                    <th>Source Path</th>
+                    <th>Dest Path</th>
+                  </tr>
+                </thead>
+                <tbody id="history-tbody">
+                  <tr><td colspan="7" class="empty-cell">Loading history...</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="pagination-bar">
+              <span id="history-page-info" class="muted">Page 1 of 1 (0 events)</span>
+              <div class="inline-actions">
+                <button id="history-prev-btn" class="btn btn-secondary" type="button" disabled>Previous</button>
+                <button id="history-next-btn" class="btn btn-secondary" type="button" disabled>Next</button>
+              </div>
+            </div>
+          </article>
+        </section>
+
+        <!-- ALERTS VIEW -->
+        <section id="view-alerts" class="view-section hidden">
+          <article class="card">
+            <div class="card-header">
+              <h2>Security Alerts</h2>
+              <div class="inline-actions">
+                <select id="alerts-ack-filter" aria-label="Filter alerts by status">
+                  <option value="false">Unacknowledged</option>
+                  <option value="all">All Alerts</option>
+                  <option value="true">Acknowledged</option>
+                </select>
+                <button id="ack-all-btn" class="btn btn-primary" type="button">Acknowledge All</button>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Time (UTC)</th>
+                    <th>Rule</th>
+                    <th>Severity</th>
+                    <th>Details</th>
+                    <th>Status</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="alerts-tbody">
+                  <tr><td colspan="7" class="empty-cell">No alerts triggered.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="pagination-bar">
+              <span id="alerts-page-info" class="muted">Page 1 of 1</span>
+              <div class="inline-actions">
+                <button id="alerts-prev-btn" class="btn btn-secondary" type="button" disabled>Previous</button>
+                <button id="alerts-next-btn" class="btn btn-secondary" type="button" disabled>Next</button>
+              </div>
+            </div>
+          </article>
+        </section>
+
+        <!-- SETTINGS VIEW -->
+        <section id="view-settings" class="view-section hidden">
+          <article class="card">
+            <div class="card-header">
+              <h2>Monitoring &amp; Alert Configuration</h2>
+            </div>
+            <form id="settings-form" class="settings-form">
+              <div class="settings-grid">
+                <div class="settings-group">
+                  <h3>Watchdog Target &amp; Filtering</h3>
+                  <div class="field">
+                    <label for="cfg-watch-path">Monitored Directory Path</label>
+                    <input id="cfg-watch-path" type="text" required />
+                    <small class="muted">System directories and drive roots are blocked by default.</small>
+                  </div>
+                  <div class="field checkbox-field">
+                    <label><input id="cfg-recursive" type="checkbox" /> Monitor subdirectories recursively</label>
+                  </div>
+                  <div class="field">
+                    <label for="cfg-debounce">Modify Debounce Window (seconds)</label>
+                    <input id="cfg-debounce" type="number" step="0.1" min="0" max="60" required />
+                  </div>
+                  <div class="field">
+                    <label for="cfg-ignore">Ignore Patterns (comma-separated)</label>
+                    <textarea id="cfg-ignore" rows="3"></textarea>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <h3>Alert Thresholds &amp; Rules</h3>
+                  <div class="two-col">
+                    <div class="field">
+                      <label for="cfg-mass-del-count">Mass Delete Count</label>
+                      <input id="cfg-mass-del-count" type="number" min="1" max="10000" required />
+                    </div>
+                    <div class="field">
+                      <label for="cfg-mass-del-win">Delete Window (sec)</label>
+                      <input id="cfg-mass-del-win" type="number" min="1" max="3600" required />
+                    </div>
+                  </div>
+                  <div class="two-col">
+                    <div class="field">
+                      <label for="cfg-burst-mod-count">Burst Modify Count</label>
+                      <input id="cfg-burst-mod-count" type="number" min="1" max="10000" required />
+                    </div>
+                    <div class="field">
+                      <label for="cfg-burst-mod-win">Modify Window (sec)</label>
+                      <input id="cfg-burst-mod-win" type="number" min="1" max="3600" required />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="cfg-suspicious-ext">Suspicious Extensions (comma-separated)</label>
+                    <input id="cfg-suspicious-ext" type="text" />
+                  </div>
+                  <div class="field">
+                    <label for="cfg-ransom-ext">Ransomware Extensions (comma-separated)</label>
+                    <input id="cfg-ransom-ext" type="text" />
+                  </div>
+                  <div class="field checkbox-field">
+                    <label><input id="cfg-work-hours-enabled" type="checkbox" /> Alert on activity outside working hours</label>
+                  </div>
+                  <div class="two-col">
+                    <div class="field">
+                      <label for="cfg-work-start">Working Start (HH:MM)</label>
+                      <input id="cfg-work-start" type="time" required />
+                    </div>
+                    <div class="field">
+                      <label for="cfg-work-end">Working End (HH:MM)</label>
+                      <input id="cfg-work-end" type="time" required />
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <h3>OS-Level Read Auditing (Optional)</h3>
+                  <div class="field checkbox-field">
+                    <label><input id="cfg-audit-enabled" type="checkbox" /> Enable OS audit backend when privileged</label>
+                  </div>
+                  <div class="field checkbox-field">
+                    <label><input id="cfg-audit-actor" type="checkbox" /> Opt-in: Record process name &amp; user on OS audit events</label>
+                    <small class="muted">Disabled by default for privacy; applies only to privileged os_audit events.</small>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-footer">
+                <button class="btn btn-primary" type="submit">Save Configuration</button>
+                <span id="settings-feedback" class="muted" role="status" aria-live="polite"></span>
+              </div>
+            </form>
+          </article>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="assertive" aria-atomic="true"></div>
+</body>
+</html>
