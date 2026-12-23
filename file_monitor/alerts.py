@@ -230,3 +230,236 @@ class AlertEngine:
             computed = max_severity(computed, trig.severity)
 
         return triggers, computed
+
+
+@dataclass(frozen=True)
+class AccessAlertTrigger:
+    """Alert trigger for Windows Security Event Log file access rules ('needs review')."""
+
+    rule_name: str
+    severity: str
+    threshold: str
+    message: str
+    file_path: str | None = None
+    supporting_events: list[int] | None = None
+
+
+class AccessAlertEngine:
+    """Rule-based evaluator for grouped/raw Windows file access events."""
+
+    def __init__(
+        self,
+        access_alert_cfg: dict[str, Any],
+        sensitive_folders: list[str] | None = None,
+        folder_allowed_accounts: dict[str, list[str]] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._user_files: dict[str, deque[tuple[float, str, int]]] = {}
+        self._user_burst: dict[str, deque[tuple[float, int]]] = {}
+        self._sens_hits: dict[str, deque[tuple[float, int]]] = {}
+        self._user_denied: dict[str, deque[tuple[float, int]]] = {}
+        self.update_config(access_alert_cfg, sensitive_folders, folder_allowed_accounts)
+
+    def update_config(
+        self,
+        access_alert_cfg: dict[str, Any],
+        sensitive_folders: list[str] | None = None,
+        folder_allowed_accounts: dict[str, list[str]] | None = None,
+    ) -> None:
+        with self._lock:
+            self.many_files_count = int(access_alert_cfg.get("many_files_count", 50))
+            self.many_files_window = float(access_alert_cfg.get("many_files_window_seconds", 300.0))
+            self.burst_access_count = int(access_alert_cfg.get("burst_access_count", 100))
+            self.burst_access_window = float(access_alert_cfg.get("burst_access_window_seconds", 60.0))
+            self.sensitive_folder_count = int(access_alert_cfg.get("sensitive_folder_count", 10))
+            self.sensitive_folder_window = float(access_alert_cfg.get("sensitive_folder_window_seconds", 600.0))
+            self.denied_count = int(access_alert_cfg.get("denied_count", 5))
+            self.denied_window = float(access_alert_cfg.get("denied_window_seconds", 300.0))
+            self.unexpected_account_enabled = bool(access_alert_cfg.get("unexpected_account_enabled", True))
+            self.sensitive_delete_enabled = bool(access_alert_cfg.get("sensitive_delete_enabled", True))
+            self.sensitive_folders = [
+                os.path.normcase(os.path.realpath(p)) for p in (sensitive_folders or []) if p
+            ]
+            self.folder_allowed_accounts = {
+                os.path.normcase(os.path.realpath(k)): {a.lower() for a in v}
+                for k, v in (folder_allowed_accounts or {}).items()
+            }
+
+    def _matching_sensitive_folder(self, full_path: str) -> str | None:
+        norm = os.path.normcase(full_path)
+        for sf in self.sensitive_folders:
+            if norm == sf or norm.startswith(sf + os.sep):
+                return sf
+        return None
+
+    def evaluate(
+        self,
+        *,
+        event_id: int,
+        username: str,
+        domain: str,
+        full_path: str,
+        access_category: str,
+        result: str,
+        confirmed_delete: bool = False,
+        access_row_id: int | None = None,
+        now_monotonic: float | None = None,
+    ) -> list[AccessAlertTrigger]:
+        """Evaluate an access event against the 6 access-audit rules + 1102 log-cleared."""
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        triggers: list[AccessAlertTrigger] = []
+        acct = f"{domain}\\{username}" if domain and domain != "Not available" else username
+        acct_key = acct.lower()
+        ev_ref = [access_row_id] if access_row_id is not None else []
+
+        if event_id == 1102:
+            triggers.append(
+                AccessAlertTrigger(
+                    rule_name="security_log_cleared",
+                    severity="critical",
+                    threshold="Event ID 1102",
+                    message=f"Needs review: Windows Security Event Log was cleared by {acct}.",
+                    file_path=None,
+                    supporting_events=ev_ref,
+                )
+            )
+            return triggers
+
+        with self._lock:
+            # 1. Many distinct files accessed by one account (> N in T sec)
+            dq_files = self._user_files.setdefault(acct_key, deque())
+            dq_files.append((now, full_path.lower(), access_row_id or 0))
+            cutoff_mf = now - self.many_files_window
+            while dq_files and dq_files[0][0] < cutoff_mf:
+                dq_files.popleft()
+            distinct_files = {item[1] for item in dq_files}
+            if len(distinct_files) > self.many_files_count:
+                supp = [item[2] for item in dq_files if item[2]]
+                dq_files.clear()
+                triggers.append(
+                    AccessAlertTrigger(
+                        rule_name="many_files_accessed",
+                        severity="medium",
+                        threshold=f">{self.many_files_count} distinct files in {self.many_files_window:g}s",
+                        message=(
+                            f"Needs review: account {acct} accessed {len(distinct_files)} distinct "
+                            f"files within {self.many_files_window:g}s."
+                        ),
+                        file_path=full_path,
+                        supporting_events=supp[-20:],
+                    )
+                )
+
+            # 2. Burst access (> N accesses by one account in T sec)
+            dq_burst = self._user_burst.setdefault(acct_key, deque())
+            dq_burst.append((now, access_row_id or 0))
+            cutoff_b = now - self.burst_access_window
+            while dq_burst and dq_burst[0][0] < cutoff_b:
+                dq_burst.popleft()
+            if len(dq_burst) > self.burst_access_count:
+                supp = [item[1] for item in dq_burst if item[1]]
+                count = len(dq_burst)
+                dq_burst.clear()
+                triggers.append(
+                    AccessAlertTrigger(
+                        rule_name="burst_access",
+                        severity="medium",
+                        threshold=f">{self.burst_access_count} accesses in {self.burst_access_window:g}s",
+                        message=(
+                            f"Needs review: account {acct} generated {count} accesses within "
+                            f"{self.burst_access_window:g}s."
+                        ),
+                        file_path=full_path,
+                        supporting_events=supp[-20:],
+                    )
+                )
+
+            # 3. Sensitive folder access (> N accesses in T sec)
+            sens_folder = self._matching_sensitive_folder(full_path)
+            if sens_folder:
+                dq_sens = self._sens_hits.setdefault(sens_folder, deque())
+                dq_sens.append((now, access_row_id or 0))
+                cutoff_s = now - self.sensitive_folder_window
+                while dq_sens and dq_sens[0][0] < cutoff_s:
+                    dq_sens.popleft()
+                if len(dq_sens) > self.sensitive_folder_count:
+                    supp = [item[1] for item in dq_sens if item[1]]
+                    count = len(dq_sens)
+                    dq_sens.clear()
+                    triggers.append(
+                        AccessAlertTrigger(
+                            rule_name="sensitive_folder_access",
+                            severity="high",
+                            threshold=f">{self.sensitive_folder_count} accesses in {self.sensitive_folder_window:g}s",
+                            message=(
+                                f"Needs review: {count} accesses in sensitive folder "
+                                f"'{sens_folder}' within {self.sensitive_folder_window:g}s."
+                            ),
+                            file_path=full_path,
+                            supporting_events=supp[-20:],
+                        )
+                    )
+
+            # 4. Unexpected account on folder's allowed list
+            if self.unexpected_account_enabled:
+                norm_full = os.path.normcase(full_path)
+                for folder_k, allowed_set in self.folder_allowed_accounts.items():
+                    if allowed_set and (norm_full == folder_k or norm_full.startswith(folder_k + os.sep)):
+                        if username.lower() not in allowed_set and acct_key not in allowed_set:
+                            triggers.append(
+                                AccessAlertTrigger(
+                                    rule_name="unexpected_account",
+                                    severity="high",
+                                    threshold=f"Allowed: {', '.join(sorted(allowed_set))}",
+                                    message=(
+                                        f"Needs review: account {acct} accessed '{full_path}' "
+                                        "outside the folder's allowed account list."
+                                    ),
+                                    file_path=full_path,
+                                    supporting_events=ev_ref,
+                                )
+                            )
+                        break
+
+            # 5. Any confirmed delete in a sensitive folder
+            if self.sensitive_delete_enabled and sens_folder and confirmed_delete:
+                triggers.append(
+                    AccessAlertTrigger(
+                        rule_name="sensitive_folder_delete",
+                        severity="high",
+                        threshold="Any confirmed delete in sensitive folder",
+                        message=(
+                            f"Needs review: confirmed delete on '{full_path}' in sensitive "
+                            f"folder by {acct}."
+                        ),
+                        file_path=full_path,
+                        supporting_events=ev_ref,
+                    )
+                )
+
+            # 6. Denied attempts (>= N failed attempts by one account in T sec)
+            if result == "Failure" or event_id == 4656:
+                dq_den = self._user_denied.setdefault(acct_key, deque())
+                dq_den.append((now, access_row_id or 0))
+                cutoff_d = now - self.denied_window
+                while dq_den and dq_den[0][0] < cutoff_d:
+                    dq_den.popleft()
+                if len(dq_den) >= self.denied_count:
+                    supp = [item[1] for item in dq_den if item[1]]
+                    count = len(dq_den)
+                    dq_den.clear()
+                    triggers.append(
+                        AccessAlertTrigger(
+                            rule_name="denied_access_attempts",
+                            severity="high",
+                            threshold=f">={self.denied_count} failures in {self.denied_window:g}s",
+                            message=(
+                                f"Needs review: {count} access-denied attempts by {acct} "
+                                f"within {self.denied_window:g}s."
+                            ),
+                            file_path=full_path,
+                            supporting_events=supp[-20:],
+                        )
+                    )
+
+        return triggers

@@ -53,8 +53,24 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "debug": False,
     "os_audit": {
         "enabled": True,
-        "collect_actor_info": False,
+        "collect_actor_info": True,
         "poll_interval_seconds": 2.0,
+        "access_grouping_window_seconds": 3.0,
+        "hide_background_processes": False,
+        "sensitive_folders": [],
+        "folder_allowed_accounts": {},
+    },
+    "access_alerts": {
+        "many_files_count": 50,
+        "many_files_window_seconds": 300.0,
+        "burst_access_count": 100,
+        "burst_access_window_seconds": 60.0,
+        "sensitive_folder_count": 10,
+        "sensitive_folder_window_seconds": 600.0,
+        "denied_count": 5,
+        "denied_window_seconds": 300.0,
+        "unexpected_account_enabled": True,
+        "sensitive_delete_enabled": True,
     },
     "alerts": {
         "mass_delete_count": 5,
@@ -298,7 +314,8 @@ def validate_config(cfg: dict[str, Any], ensure_watch_dir: bool = False) -> dict
 
     os_audit = merged.get("os_audit", {})
     os_audit["enabled"] = bool(os_audit.get("enabled", True))
-    os_audit["collect_actor_info"] = bool(os_audit.get("collect_actor_info", False))
+    os_audit["collect_actor_info"] = bool(os_audit.get("collect_actor_info", True))
+    os_audit["hide_background_processes"] = bool(os_audit.get("hide_background_processes", False))
     try:
         poll_sec = float(os_audit.get("poll_interval_seconds", 2.0))
     except (TypeError, ValueError) as exc:
@@ -306,7 +323,61 @@ def validate_config(cfg: dict[str, Any], ensure_watch_dir: bool = False) -> dict
     if poll_sec < 0.5 or poll_sec > 60:
         raise ConfigError("os_audit.poll_interval_seconds must be between 0.5 and 60.")
     os_audit["poll_interval_seconds"] = poll_sec
+
+    try:
+        grp_win = float(os_audit.get("access_grouping_window_seconds", 3.0))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("os_audit.access_grouping_window_seconds must be a number.") from exc
+    if grp_win < 0.5 or grp_win > 60:
+        raise ConfigError("os_audit.access_grouping_window_seconds must be between 0.5 and 60.")
+    os_audit["access_grouping_window_seconds"] = grp_win
+
+    sens = os_audit.get("sensitive_folders", [])
+    if not isinstance(sens, list) or not all(isinstance(p, str) for p in sens):
+        raise ConfigError("os_audit.sensitive_folders must be a list of folder paths.")
+    os_audit["sensitive_folders"] = [
+        str(Path(os.path.realpath(os.path.abspath(p.strip()))))
+        for p in sens
+        if p.strip()
+    ]
+
+    allowed_map = os_audit.get("folder_allowed_accounts", {})
+    if not isinstance(allowed_map, dict):
+        raise ConfigError("os_audit.folder_allowed_accounts must be an object.")
+    norm_allowed: dict[str, list[str]] = {}
+    for folder_k, acct_list in allowed_map.items():
+        if not isinstance(folder_k, str) or not isinstance(acct_list, list):
+            continue
+        norm_key = str(Path(os.path.realpath(os.path.abspath(folder_k.strip()))))
+        norm_allowed[norm_key] = [str(a).strip() for a in acct_list if str(a).strip()]
+    os_audit["folder_allowed_accounts"] = norm_allowed
     merged["os_audit"] = os_audit
+
+    acc_alerts = merged.get("access_alerts", {})
+    for int_f in ("many_files_count", "burst_access_count", "sensitive_folder_count", "denied_count"):
+        try:
+            v = int(acc_alerts[int_f])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConfigError(f"access_alerts.{int_f} must be an integer.") from exc
+        if v < 1 or v > 100000:
+            raise ConfigError(f"access_alerts.{int_f} must be between 1 and 100000.")
+        acc_alerts[int_f] = v
+    for flt_f in (
+        "many_files_window_seconds",
+        "burst_access_window_seconds",
+        "sensitive_folder_window_seconds",
+        "denied_window_seconds",
+    ):
+        try:
+            vf = float(acc_alerts[flt_f])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ConfigError(f"access_alerts.{flt_f} must be a number.") from exc
+        if vf < 1.0 or vf > 86400.0:
+            raise ConfigError(f"access_alerts.{flt_f} must be between 1 and 86400 seconds.")
+        acc_alerts[flt_f] = vf
+    acc_alerts["unexpected_account_enabled"] = bool(acc_alerts.get("unexpected_account_enabled", True))
+    acc_alerts["sensitive_delete_enabled"] = bool(acc_alerts.get("sensitive_delete_enabled", True))
+    merged["access_alerts"] = acc_alerts
 
     alerts = merged.get("alerts", {})
     for int_field in ("mass_delete_count", "burst_modify_count"):

@@ -34,6 +34,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+try:
+    from . import windows_audit as win_audit
+except ImportError:
+    import windows_audit as win_audit
+
+
 @dataclass(frozen=True)
 class AuditEvent:
     """Normalized OS-level file access event emitted by an AccessAuditor."""
@@ -44,6 +50,7 @@ class AuditEvent:
     timestamp: str | None = None
     actor_process: str | None = None
     actor_user: str | None = None
+    parsed_security: win_audit.ParsedSecurityEvent | None = None
 
 
 class AccessAuditor(ABC):
@@ -290,41 +297,83 @@ class LinuxAuditdAuditor(AccessAuditor):
 
 
 class WindowsSecurityAuditor(AccessAuditor):
-    """Windows Security Event Log (Event ID 4663) auditor.
+    """Windows Security Event Log auditor for Event IDs 4663, 4656, 4660, 1102.
 
     Requires Administrator privileges (``SeSecurityPrivilege``), the Windows
-    'Audit File System' policy enabled, and a SACL configured on the target
-    directory. Reads Event ID 4663 entries via ``wevtutil``.
+    'Audit File System' policy (GUID {0CCE921D-69AE-11D9-BED3-505054503030}),
+    and an NTFS SACL configured on the target directory.
     """
 
     backend_name = "windows_security_4663"
 
-    def __init__(self, poll_interval: float = 2.0) -> None:
+    def __init__(self, poll_interval: float = 2.0, db: Any = None) -> None:
         self._poll_interval = max(0.5, float(poll_interval))
+        self._db = db
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._watch_path: Path | None = None
-        self._collect_actor_info = False
+        self._collect_actor_info = True
+        self._computer_name = os.environ.get("COMPUTERNAME") or platform.node() or "LOCALHOST"
         self._last_record_id = 0
+        self._gap_detected = False
+        self._gap_message: str | None = None
+        self._log_max_size_bytes: int | None = None
         self._last_error: str | None = None
 
     @staticmethod
     def _is_windows_admin() -> bool:
-        if platform.system() != "Windows":
-            return False
+        return win_audit.is_elevated()
+
+    def _query_log_metadata(self) -> tuple[int, int | None]:
+        """Return (oldest_record_id_approx_or_max_size, max_size_bytes) from wevtutil gli Security."""
+        max_size: int | None = None
         try:
-            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+            proc = subprocess.run(
+                ["wevtutil", "gli", "Security"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if line.lower().startswith("maxlogsize:") or line.lower().startswith("maxsize:"):
+                        val_str = line.split(":", 1)[1].strip()
+                        try:
+                            max_size = int(val_str)
+                        except ValueError:
+                            pass
         except Exception:
-            return False
+            pass
+        return 0, max_size
+
+    def _fetch_boundary_record_id(self, newest: bool = True) -> int:
+        try:
+            args = [
+                "wevtutil",
+                "qe",
+                "Security",
+                "/q:*[System[(EventID=4663 or EventID=4656 or EventID=4660 or EventID=1102)]]",
+                "/c:1",
+                "/f:xml",
+            ]
+            if newest:
+                args.insert(4, "/rd:true")
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=5)
+            if proc.returncode == 0 and proc.stdout.strip():
+                root = ET.fromstring(f"<Events>{proc.stdout}</Events>")
+                rec_el = root.find(".//{*}EventRecordID")
+                if rec_el is not None and rec_el.text:
+                    return int(rec_el.text)
+        except Exception:
+            pass
+        return 0
 
     def check_availability(self) -> tuple[bool, str]:
         if platform.system() != "Windows":
             return False, "Windows Security Event Log backend only runs on Windows."
-        if not self._is_windows_admin():
-            return (
-                False,
-                "Requires Administrator privileges (SeSecurityPrivilege) to read Security Event ID 4663 and a folder SACL",
-            )
+        priv = win_audit.check_security_privilege(enable=True)
+        if not priv["elevated"]:
+            return False, "Administrator privileges required (run terminal as Administrator)"
         if not shutil.which("wevtutil"):
             return False, "wevtutil.exe is not available on PATH"
         try:
@@ -335,14 +384,17 @@ class WindowsSecurityAuditor(AccessAuditor):
                 timeout=5,
             )
             if probe.returncode != 0:
-                return (
-                    False,
-                    "Cannot query Windows Security Event Log (missing SeSecurityPrivilege)",
-                )
+                return False, "Cannot query Windows Security Event Log (missing SeSecurityPrivilege)"
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"Failed to probe Windows Security log: {exc}"
 
-        return True, "Windows Security Event Log (ID 4663) accessible (ensure folder SACL is configured)"
+        policy = win_audit.check_file_system_audit_policy()
+        if not policy["configured"]:
+            return (
+                False,
+                f"Windows auditing not configured ({policy['raw_setting']}). Run: {policy['command']}",
+            )
+        return True, "Windows Security Event Log (4663/4656/4660/1102) active"
 
     def start(
         self,
@@ -351,122 +403,128 @@ class WindowsSecurityAuditor(AccessAuditor):
         collect_actor_info: bool,
         callback: Callable[[AuditEvent], None],
     ) -> None:
+        self._watch_path = watch_path
         available, reason = self.check_availability()
         if not available:
             self._last_error = reason
             return
 
-        self._watch_path = watch_path
         self._collect_actor_info = collect_actor_info
         self._stop_event.clear()
         self._last_error = None
-        self._last_record_id = self._fetch_latest_record_id()
+        _, self._log_max_size_bytes = self._query_log_metadata()
+
+        # Resume from saved bookmark if present; detect rollover/clear gaps
+        bookmark = self._db.get_bookmark(self._computer_name) if self._db else None
+        if bookmark and int(bookmark.get("last_record_id") or 0) > 0:
+            saved_id = int(bookmark["last_record_id"])
+            oldest_id = self._fetch_boundary_record_id(newest=False)
+            newest_id = self._fetch_boundary_record_id(newest=True)
+            if oldest_id > 0 and saved_id < oldest_id:
+                self._gap_detected = True
+                self._gap_message = (
+                    f"Security log gap detected: saved bookmark #{saved_id} is older than "
+                    f"oldest available record #{oldest_id}. Consider increasing Security log size."
+                )
+            elif newest_id > 0 and newest_id < saved_id:
+                self._gap_detected = True
+                self._gap_message = (
+                    f"Security log appears to have been cleared or reset (saved #{saved_id}, current newest #{newest_id})."
+                )
+                saved_id = 0
+            self._last_record_id = saved_id
+        else:
+            self._last_record_id = self._fetch_boundary_record_id(newest=True)
+
+        if self._db:
+            self._db.save_bookmark(
+                computer_name=self._computer_name,
+                last_record_id=self._last_record_id,
+                gap_detected=self._gap_detected,
+                gap_message=self._gap_message,
+                log_max_size_bytes=self._log_max_size_bytes,
+            )
 
         self._thread = threading.Thread(
             target=self._poll_loop,
             args=(callback,),
-            name="WindowsSecurity4663Poller",
+            name="WindowsSecurityAuditPoller",
             daemon=True,
         )
         self._thread.start()
-
-    def _fetch_latest_record_id(self) -> int:
-        try:
-            proc = subprocess.run(
-                [
-                    "wevtutil",
-                    "qe",
-                    "Security",
-                    "/q:*[System[(EventID=4663)]]",
-                    "/c:1",
-                    "/rd:true",
-                    "/f:xml",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                wrapped = f"<Events>{proc.stdout}</Events>"
-                root = ET.fromstring(wrapped)
-                rec_el = root.find(".//{*}EventRecordID")
-                if rec_el is not None and rec_el.text:
-                    return int(rec_el.text)
-        except Exception:
-            pass
-        return 0
 
     def _poll_loop(self, callback: Callable[[AuditEvent], None]) -> None:
         watch_prefix = str(self._watch_path).rstrip("\\/").lower() if self._watch_path else ""
         while not self._stop_event.is_set():
             try:
-                query = f"*[System[(EventID=4663) and (EventRecordID>{self._last_record_id})]]"
+                query = (
+                    "*[System[(EventID=4663 or EventID=4656 or EventID=4660 or EventID=1102) "
+                    f"and (EventRecordID>{self._last_record_id})]]"
+                )
                 proc = subprocess.run(
-                    ["wevtutil", "qe", "Security", f"/q:{query}", "/c:50", "/f:xml"],
+                    ["wevtutil", "qe", "Security", f"/q:{query}", "/c:100", "/f:xml"],
                     capture_output=True,
                     text=True,
-                    timeout=5,
+                    timeout=8,
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
-                    self._parse_events_xml(proc.stdout, watch_prefix, callback)
+                    self._process_xml_batch(proc.stdout, watch_prefix, callback)
             except (OSError, subprocess.SubprocessError) as exc:
                 self._last_error = f"wevtutil polling failed: {exc}"
             self._stop_event.wait(self._poll_interval)
 
-    def _parse_events_xml(
+    def _process_xml_batch(
         self,
         xml_fragment: str,
         watch_prefix: str,
         callback: Callable[[AuditEvent], None],
     ) -> None:
-        try:
-            root = ET.fromstring(f"<Events>{xml_fragment}</Events>")
-        except ET.ParseError:
+        parsed_events = win_audit.parse_security_events_xml(xml_fragment)
+        if not parsed_events:
             return
 
-        for event_el in root.findall(".//{*}Event"):
-            rec_el = event_el.find(".//{*}EventRecordID")
-            if rec_el is not None and rec_el.text:
-                rec_id = int(rec_el.text)
-                if rec_id > self._last_record_id:
-                    self._last_record_id = rec_id
+        max_rec = self._last_record_id
+        latest_ts: str | None = None
+        for ev in parsed_events:
+            if ev.event_record_id > max_rec:
+                max_rec = ev.event_record_id
+                latest_ts = ev.timestamp_utc
 
-            data_map: dict[str, str] = {}
-            for data_el in event_el.findall(".//{*}EventData/{*}Data"):
-                name = data_el.attrib.get("Name")
-                if name:
-                    data_map[name] = data_el.text or ""
+            # Keep 1102 (log cleared) and 4660 (handle-correlated deletion, no path in XML);
+            # filter 4663/4656 to the monitored folder prefix.
+            if ev.event_id in (4663, 4656) and ev.full_path != "Not available":
+                if watch_prefix and not ev.full_path.lower().startswith(watch_prefix):
+                    continue
 
-            obj_name = data_map.get("ObjectName", "")
-            if not obj_name:
-                continue
-            norm_obj = os.path.realpath(obj_name)
-            if watch_prefix and not norm_obj.lower().startswith(watch_prefix):
-                continue
-
-            access_mask_str = data_map.get("AccessMask", "0x0")
-            try:
-                mask = int(access_mask_str, 16)
-            except ValueError:
-                mask = 0
-            if (mask & 0x1) == 0:
-                continue
-
-            actor_process = None
-            actor_user = None
-            if self._collect_actor_info:
-                actor_process = data_map.get("ProcessName") or None
-                actor_user = data_map.get("SubjectUserName") or None
+            ev_type = "accessed"
+            if ev.event_id == 4660 or ev.access_category == "Delete":
+                ev_type = "deleted"
+            elif ev.access_category == "Write":
+                ev_type = "modified"
 
             callback(
                 AuditEvent(
-                    event_type="accessed",
-                    src_path=norm_obj,
-                    is_directory=os.path.isdir(norm_obj),
-                    actor_process=actor_process,
-                    actor_user=actor_user,
+                    event_type=ev_type,
+                    src_path=ev.full_path,
+                    is_directory=(ev.object_type.lower() == "directory") or os.path.isdir(ev.full_path),
+                    timestamp=ev.timestamp_utc,
+                    actor_process=ev.process_name if self._collect_actor_info else None,
+                    actor_user=ev.username if self._collect_actor_info else None,
+                    parsed_security=ev,
                 )
             )
+
+        if max_rec > self._last_record_id:
+            self._last_record_id = max_rec
+            if self._db:
+                self._db.save_bookmark(
+                    computer_name=self._computer_name,
+                    last_record_id=self._last_record_id,
+                    last_timestamp_utc=latest_ts,
+                    gap_detected=self._gap_detected,
+                    gap_message=self._gap_message,
+                    log_max_size_bytes=self._log_max_size_bytes,
+                )
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -476,13 +534,47 @@ class WindowsSecurityAuditor(AccessAuditor):
 
     def status(self) -> dict[str, Any]:
         avail, reason = self.check_availability()
+        running = bool(self._thread and self._thread.is_alive())
+        priv = win_audit.check_security_privilege(enable=False)
+        policy = win_audit.check_file_system_audit_policy()
+        sacl = (
+            win_audit.inspect_folder_sacl(self._watch_path)
+            if self._watch_path
+            else None
+        )
+
+        if running:
+            state_label = "Running"
+        elif self._last_error and avail:
+            state_label = "Monitoring error"
+        elif not priv["elevated"]:
+            state_label = "Administrator privileges required"
+        elif not policy["configured"]:
+            state_label = "Windows auditing not configured"
+        else:
+            state_label = "Stopped"
+
+        size_warning = None
+        if self._log_max_size_bytes is not None and self._log_max_size_bytes < 64 * 1024 * 1024:
+            size_warning = (
+                f"Security log max size is {self._log_max_size_bytes // (1024 * 1024)} MB; "
+                "consider increasing to at least 64 MB to avoid rollover gaps."
+            )
+
         return {
             "available": avail,
-            "running": bool(self._thread and self._thread.is_alive()),
+            "running": running,
+            "state_label": state_label,
             "backend": self.backend_name,
             "platform": "Windows",
             "reason": self._last_error or reason,
             "collect_actor_info": self._collect_actor_info,
+            "privileges": priv,
+            "audit_policy": policy,
+            "sacl": sacl,
+            "gap_detected": self._gap_detected,
+            "gap_message": self._gap_message,
+            "log_size_warning": size_warning,
         }
 
 
@@ -526,7 +618,12 @@ class MacOSEndpointAuditor(AccessAuditor):
         }
 
 
-def create_auditor(enabled: bool = True, poll_interval: float = 2.0) -> AccessAuditor:
+def create_auditor(
+    enabled: bool = True,
+    poll_interval: float = 2.0,
+    db: Any = None,
+    watch_path: Path | None = None,
+) -> AccessAuditor:
     """Auto-detect platform and privileges, returning an active backend or NullAuditor."""
     sys_name = platform.system()
     if not enabled:
@@ -536,7 +633,12 @@ def create_auditor(enabled: bool = True, poll_interval: float = 2.0) -> AccessAu
     if sys_name == "Linux":
         candidate = LinuxAuditdAuditor(poll_interval=poll_interval)
     elif sys_name == "Windows":
-        candidate = WindowsSecurityAuditor(poll_interval=poll_interval)
+        candidate = WindowsSecurityAuditor(poll_interval=poll_interval, db=db)
+        if watch_path is not None:
+            candidate._watch_path = watch_path
+        # On Windows, return WindowsSecurityAuditor even when unprivileged so its
+        # status() exposes granular privilege/policy/SACL state; start() safely no-ops.
+        return candidate
     elif sys_name == "Darwin":
         candidate = MacOSEndpointAuditor()
     else:

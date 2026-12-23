@@ -193,12 +193,14 @@ class MonitorService:
         mode: str = "dashboard",
         on_event: Callable[[dict[str, Any]], None] | None = None,
         on_alert: Callable[[dict[str, Any]], None] | None = None,
+        on_access: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.cfg = config_mod.validate_config(cfg, ensure_watch_dir=True)
         self.db = db or db_mod.Database(self.cfg["db_path"])
         self.mode = mode
         self._on_event = on_event
         self._on_alert = on_alert
+        self._on_access = on_access
 
         self._lock = threading.RLock()
         self._observer: Any = None
@@ -207,6 +209,12 @@ class MonitorService:
         )
         self._debouncer = ModifyDebouncer(self.cfg["debounce_seconds"])
         self._alert_engine = alerts_mod.AlertEngine(self.cfg["alerts"])
+        os_audit_cfg = self.cfg.get("os_audit", {})
+        self._access_alert_engine = alerts_mod.AccessAlertEngine(
+            self.cfg.get("access_alerts", {}),
+            sensitive_folders=os_audit_cfg.get("sensitive_folders", []),
+            folder_allowed_accounts=os_audit_cfg.get("folder_allowed_accounts", {}),
+        )
         self._running = False
         self._started_at: str | None = None
         self._events_recorded = 0
@@ -282,6 +290,12 @@ class MonitorService:
             self.cfg = validated
             self._debouncer = ModifyDebouncer(validated["debounce_seconds"])
             self._alert_engine.update_config(validated["alerts"])
+            os_audit_cfg = validated.get("os_audit", {})
+            self._access_alert_engine.update_config(
+                validated.get("access_alerts", {}),
+                sensitive_folders=os_audit_cfg.get("sensitive_folders", []),
+                folder_allowed_accounts=os_audit_cfg.get("folder_allowed_accounts", {}),
+            )
             self._excluded_paths = self._build_excluded_paths()
 
     def _check_single_instance_lock(self) -> None:
@@ -378,11 +392,13 @@ class MonitorService:
             self._auditor = auditor_mod.create_auditor(
                 enabled=bool(os_audit_cfg.get("enabled", True)),
                 poll_interval=float(os_audit_cfg.get("poll_interval_seconds", 2.0)),
+                db=self.db,
+                watch_path=watch_path,
             )
             self._auditor.start(
                 watch_path=watch_path,
                 recursive=bool(self.cfg["recursive"]),
-                collect_actor_info=bool(os_audit_cfg.get("collect_actor_info", False)),
+                collect_actor_info=bool(os_audit_cfg.get("collect_actor_info", True)),
                 callback=self.handle_audit_event,
             )
 
@@ -487,10 +503,106 @@ class MonitorService:
 
     def handle_audit_event(self, audit_event: auditor_mod.AuditEvent) -> int | None:
         """Process a real OS-level access event emitted by an AccessAuditor."""
-        if self.should_ignore(audit_event.src_path):
+        if audit_event.src_path != "Not available" and self.should_ignore(audit_event.src_path):
             return None
 
-        collect_actor = bool(self.cfg.get("os_audit", {}).get("collect_actor_info", False))
+        parsed = audit_event.parsed_security
+        if parsed is not None:
+            grp_win = float(
+                self.cfg.get("os_audit", {}).get("access_grouping_window_seconds", 3.0)
+            )
+            try:
+                rec_res = self.db.record_raw_audit_and_group(
+                    event_id=parsed.event_id,
+                    event_record_id=parsed.event_record_id,
+                    computer_name=parsed.computer_name,
+                    timestamp_utc=parsed.timestamp_utc,
+                    user_sid=parsed.user_sid,
+                    username=parsed.username,
+                    domain=parsed.domain,
+                    logon_id=parsed.logon_id,
+                    object_type=parsed.object_type,
+                    full_path=parsed.full_path,
+                    file_name=parsed.file_name,
+                    handle_id=parsed.handle_id,
+                    access_list=parsed.access_list,
+                    access_mask_raw=parsed.access_mask_raw,
+                    access_mask_decoded=parsed.access_mask_decoded,
+                    access_category=parsed.access_category,
+                    process_name=parsed.process_name,
+                    process_id=parsed.process_id,
+                    result=parsed.result,
+                    is_background_process=parsed.is_background_process,
+                    grouping_window_seconds=grp_win,
+                )
+            except db_mod.DatabaseError as exc:
+                self._last_error = str(exc)
+                self._logger.error("Failed to store audit event: %s", exc)
+                return None
+
+            if rec_res.get("duplicate"):
+                return None
+
+            access_id = rec_res.get("access_id")
+            resolved_path = rec_res.get("full_path") or parsed.full_path
+
+            # Evaluate the 6 access-audit rules + 1102 log cleared
+            acc_triggers = self._access_alert_engine.evaluate(
+                event_id=parsed.event_id,
+                username=parsed.username,
+                domain=parsed.domain,
+                full_path=resolved_path,
+                access_category=parsed.access_category,
+                result=parsed.result,
+                confirmed_delete=bool(rec_res.get("confirmed_delete")),
+                access_row_id=access_id,
+            )
+            for trig in acc_triggers:
+                try:
+                    alert_id = self.db.insert_alert(
+                        rule_name=trig.rule_name,
+                        severity=trig.severity,
+                        message=trig.message,
+                        file_path=trig.file_path,
+                        event_id=access_id,
+                        timestamp=parsed.timestamp_utc,
+                        threshold=trig.threshold,
+                        supporting_events=trig.supporting_events,
+                    )
+                    if self._on_alert:
+                        self._on_alert(
+                            {
+                                "id": alert_id,
+                                "timestamp": parsed.timestamp_utc,
+                                "rule_name": trig.rule_name,
+                                "severity": trig.severity,
+                                "message": trig.message,
+                                "file_path": trig.file_path,
+                                "event_id": access_id,
+                                "threshold": trig.threshold,
+                                "supporting_events": trig.supporting_events,
+                                "acknowledged": False,
+                            }
+                        )
+                except db_mod.DatabaseError as exc:
+                    self._logger.error("Access alert insert failed: %s", exc)
+
+            if self._on_access and access_id is not None and rec_res.get("is_new_group"):
+                try:
+                    detail = self.db.get_access_log_detail(access_id)
+                    if detail:
+                        self._on_access(detail)
+                except Exception:
+                    pass
+
+            # Also log into legacy events table only for non-1102 if needed? No —
+            # keep raw/grouped accesses in file_accesses & raw_audit_events, and
+            # also emit os_audit summary into events if desired? Let's record
+            # in events as os_audit so existing Live Events / History still show them!
+            if parsed.event_id == 1102 or parsed.full_path == "Not available":
+                return access_id
+
+        collect_actor = bool(self.cfg.get("os_audit", {}).get("collect_actor_info", True))
         return self._record_event(
             event_type=audit_event.event_type,
             src_path=audit_event.src_path,
@@ -537,6 +649,14 @@ class MonitorService:
                 actor_user=actor_user,
             )
             self._events_recorded += 1
+            if event_source == "fs_change":
+                self.db.link_watchdog_event(
+                    watchdog_event_id=event_id,
+                    event_type=event_type,
+                    src_path=src_path,
+                    dest_path=dest_path,
+                    timestamp_utc=ts,
+                )
         except db_mod.DatabaseError as exc:
             self._last_error = str(exc)
             self._logger.error("Database insert failed: %s", exc)
@@ -611,11 +731,21 @@ class MonitorService:
                 poll_interval=float(
                     self.cfg.get("os_audit", {}).get("poll_interval_seconds", 2.0)
                 ),
+                db=self.db,
+                watch_path=Path(self.cfg["watch_path"]),
             )
             auditor_status = preview.status()
 
+        if running:
+            watchdog_state = "Running"
+        elif last_error:
+            watchdog_state = "Monitoring error"
+        else:
+            watchdog_state = "Stopped"
+
         return {
             "running": running,
+            "watchdog_status": watchdog_state,
             "mode": self.mode,
             "pid": os.getpid(),
             "watch_path": self.cfg["watch_path"],
